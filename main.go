@@ -56,6 +56,16 @@ func parent(cfg *config) {
 	absRootfs, err := filepath.Abs(cfg.rootfs)
 	must(err)
 
+	// Create the cgroup BEFORE the child exists, so the child can be born inside it.
+	// (Moving it in after Start races: anything it forks before the move stays outside.)
+	cgroupPath, cleanup, err := setupCgroup("carracks-"+strconv.Itoa(os.Getpid()), cfg.memoryMB)
+	must(err)
+	defer cleanup()
+
+	cgDir, err := os.Open(cgroupPath)
+	must(err)
+	defer cgDir.Close()
+
 	reexecArgs := []string{
 		"--child",
 		"--rootfs=" + absRootfs,
@@ -72,15 +82,13 @@ func parent(cfg *config) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		Cloneflags:   syscall.CLONE_NEWUTS | syscall.CLONE_NEWPID | syscall.CLONE_NEWNS,
 		Unshareflags: syscall.CLONE_NEWNS,
+		// clone3(CLONE_INTO_CGROUP): the child starts life inside the cgroup (Linux 5.7+)
+		UseCgroupFD: true,
+		CgroupFD:    int(cgDir.Fd()),
 	}
 
 	// Start the child process (non-blocking)
 	must(cmd.Start())
-
-	// Attach the child's host PID to the cgroup
-	cleanup, err := setupCgroup("carracks-"+strconv.Itoa(cmd.Process.Pid), cmd.Process.Pid, cfg.memoryMB)
-	must(err)
-	defer cleanup()
 
 	// Wait for the child process to exit (blocking)
 	must(cmd.Wait())
@@ -103,35 +111,30 @@ func child(cfg *config) {
 	must(cmd.Run())
 }
 
-func setupCgroup(containerName string, pid, memLimitMB int) (func(), error) {
+func setupCgroup(containerName string, memLimitMB int) (string, func(), error) {
 	cgroupPath := filepath.Join("/sys/fs/cgroup", containerName)
 
 	// 1. Create a cgroup directory for this container
 	if err := os.MkdirAll(cgroupPath, 0755); err != nil {
-		return nil, err
+		return "", nil, err
 	}
 
 	// 2. Cap maximum memory (in bytes) and disable swap so OOM triggers cleanly
 	if memLimitMB > 0 {
 		memBytes := strconv.Itoa(memLimitMB * 1024 * 1024)
 		if err := os.WriteFile(filepath.Join(cgroupPath, "memory.max"), []byte(memBytes), 0644); err != nil {
-			return nil, err
+			return "", nil, err
 		}
 		_ = os.WriteFile(filepath.Join(cgroupPath, "memory.swap.max"), []byte("0"), 0644)
 	}
 
 	// 3. Cap max processes (prevents fork bombs like `:(){ :|:& };:`)
 	if err := os.WriteFile(filepath.Join(cgroupPath, "pids.max"), []byte("64"), 0644); err != nil {
-		return nil, err
-	}
-
-	// 4. Move the child process into this cgroup
-	if err := os.WriteFile(filepath.Join(cgroupPath, "cgroup.procs"), []byte(strconv.Itoa(pid)), 0644); err != nil {
-		return nil, err
+		return "", nil, err
 	}
 
 	cleanup := func() {
 		_ = os.Remove(cgroupPath)
 	}
-	return cleanup, nil
+	return cgroupPath, cleanup, nil
 }
